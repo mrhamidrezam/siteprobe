@@ -1,0 +1,47 @@
+{
+    "name": "mrhamidrezam/siteprobe",
+    "description": "Zero-dependency website uptime, redirect chain, SSL/TLS certificate, HTTP security headers, RFC 9309 robots.txt, sitemap.xml & HTML5 UTF-8/RTL SEO auditor with CI/SLA budgets and JUnit/Markdown/JSON reporters for PHP 8.4+.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "uptime",
+        "ssl",
+        "tls",
+        "security-headers",
+        "seo",
+        "html5",
+        "robots-txt",
+        "sitemap",
+        "http-auditor",
+        "ci-cd",
+        "junit",
+        "zero-dependency",
+        "php84"
+    ],
+    "homepage": "https://github.com/mrhamidrezam/siteprobe",
+    "authors": [
+        {
+            "name": "Hamidreza Moghaddam Kohi",
+            "email": "h4midrezam@gmail.com",
+            "homepage": "https://hamidrezamoghaddam.ir"
+        }
+    ],
+    "require": {
+        "php": "^8.4"
+    },
+    "suggest": {
+        "ext-openssl": "Required for live SSL/TLS certificate inspection over HTTPS",
+        "ext-mbstring": "Recommended for fast UTF-8 character metrics on Persian, Arabic, and CJK metadata"
+    },
+    "autoload": {
+        "psr-4": {
+            "SiteProbe\\": "src/"
+        }
+    },
+    "bin": [
+        "bin/siteprobe"
+    ],
+    "scripts": {
+        "test": "php tests/run.php"
+    }
+}

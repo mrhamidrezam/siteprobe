@@ -1,0 +1,321 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+$autoloadCandidates = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../src/autoload.php',
+    __DIR__ . '/../../../autoload.php',
+];
+
+foreach ($autoloadCandidates as $candidate) {
+    if (is_file($candidate)) {
+        require_once $candidate;
+        break;
+    }
+}
+
+use SiteProbe\Audit\AuditOptions;
+use SiteProbe\Audit\BudgetPolicy;
+use SiteProbe\Http\NativeHttpTransport;
+use SiteProbe\Http\UrlNormalizer;
+use SiteProbe\Reporting\JsonReporter;
+use SiteProbe\Reporting\JUnitReporter;
+use SiteProbe\Reporting\MarkdownReporter;
+use SiteProbe\Reporting\TerminalReporter;
+use SiteProbe\Security\SecurityGrade;
+use SiteProbe\SiteProbe;
+
+function usage(): string
+{
+    return <<<'TXT'
+SiteProbe v0.1.0 — Zero-dependency Website Uptime, TLS, Security Headers, SEO & Crawlability CLI (PHP 8.4+)
+
+Usage:
+  siteprobe audit   <url>          [--format=terminal|json|markdown] [--no-tls] [--no-robots] [--no-seo] [--max-redirects=10] [--timeout=10]
+  siteprobe check   <url>          [--status=200] [--max-latency=1500] [--min-tls-days=30] [--min-security=B] [--min-seo=70]
+                                   [--require-https] [--require-canonical] [--require-h1] [--require-og] [--format=terminal|json|markdown|junit]
+  siteprobe tls     <host-or-url>  [--port=443] [--warn-days=30] [--format=terminal|json]
+  siteprobe seo     <file-or-url>  [--base-url=<url>] [--format=terminal|json]
+  siteprobe robots  <file-or-url>  [--test-path=/admin] [--agent=Googlebot] [--format=terminal|json]
+  siteprobe sitemap <file-or-url>  [--format=terminal|json]
+  siteprobe --version | --help
+
+TXT;
+}
+
+/**
+ * @param list<string> $argv
+ * @return array{command: ?string, args: list<string>, opts: array<string, string|bool>}
+ */
+function parseCliArgs(array $argv): array
+{
+    array_shift($argv); // script name
+    $command = null;
+    $args = [];
+    $opts = [];
+
+    foreach ($argv as $token) {
+        if ($token === '--version' || $token === '-v') {
+            $opts['version'] = true;
+            continue;
+        }
+        if ($token === '--help' || $token === '-h') {
+            $opts['help'] = true;
+            continue;
+        }
+        if (str_starts_with($token, '--')) {
+            $eq = strpos($token, '=');
+            if ($eq !== false) {
+                $opts[substr($token, 2, $eq - 2)] = substr($token, $eq + 1);
+            } else {
+                $opts[substr($token, 2)] = true;
+            }
+            continue;
+        }
+        if ($command === null) {
+            $command = strtolower($token);
+        } else {
+            $args[] = $token;
+        }
+    }
+
+    return ['command' => $command, 'args' => $args, 'opts' => $opts];
+}
+
+function readInputSource(string $source, float $timeout = 10.0): array
+{
+    if (is_file($source)) {
+        $content = file_get_contents($source);
+        if ($content === false) {
+            throw new RuntimeException(sprintf('Unable to read file "%s".', $source));
+        }
+        return ['content' => $content, 'baseUrl' => null, 'headers' => []];
+    }
+
+    $transport = new NativeHttpTransport();
+    $resp = $transport->send('GET', UrlNormalizer::normalize($source), [], $timeout);
+    return ['content' => $resp->body, 'baseUrl' => $resp->url, 'headers' => $resp->headerValues('x-robots-tag')];
+}
+
+$parsed = parseCliArgs($argv);
+$opts = $parsed['opts'];
+$command = $parsed['command'];
+$args = $parsed['args'];
+
+if (($opts['version'] ?? false) === true) {
+    fwrite(STDOUT, 'SiteProbe ' . SiteProbe::VERSION . PHP_EOL);
+    exit(0);
+}
+
+if (($opts['help'] ?? false) === true || $command === null) {
+    fwrite(STDOUT, usage());
+    exit(0);
+}
+
+$format = strtolower((string) ($opts['format'] ?? 'terminal'));
+$timeout = isset($opts['timeout']) ? (float) $opts['timeout'] : 10.0;
+$ansi = !isset($opts['no-color']) && (!defined('STDOUT') || (function_exists('stream_isatty') ? @stream_isatty(STDOUT) : false));
+
+$probe = new SiteProbe();
+
+try {
+    switch ($command) {
+        case 'audit':
+        case 'check':
+            $target = $args[0] ?? null;
+            if ($target === null) {
+                fwrite(STDERR, "Error: Missing target <url>.\n");
+                exit(2);
+            }
+
+            $auditOptions = new AuditOptions(
+                timeoutSeconds: $timeout,
+                maxRedirects: isset($opts['max-redirects']) ? (int) $opts['max-redirects'] : 10,
+                tlsWarningDays: isset($opts['warn-days']) ? (int) $opts['warn-days'] : 30,
+                checkTls: !isset($opts['no-tls']),
+                checkSeo: !isset($opts['no-seo']),
+                checkRobots: !isset($opts['no-robots']),
+            );
+
+            $report = $probe->audit($target, $auditOptions);
+            $assertions = null;
+
+            if ($command === 'check') {
+                $allowedStatuses = isset($opts['status'])
+                    ? array_values(array_map('intval', explode(',', (string) $opts['status'])))
+                    : [200];
+
+                $minSecurity = null;
+                if (isset($opts['min-security'])) {
+                    $minSecurity = SecurityGrade::tryFrom(strtoupper((string) $opts['min-security']));
+                    if ($minSecurity === null) {
+                        fwrite(STDERR, "Error: Invalid --min-security grade (expected A+, A, B, C, D, or F).\n");
+                        exit(2);
+                    }
+                }
+
+                $budget = new BudgetPolicy(
+                    allowedStatusCodes: $allowedStatuses,
+                    maxLatencyMs: isset($opts['max-latency']) ? (float) $opts['max-latency'] : null,
+                    maxRedirects: isset($opts['max-redirects']) ? (int) $opts['max-redirects'] : null,
+                    requireHttps: isset($opts['require-https']),
+                    minTlsDaysRemaining: isset($opts['min-tls-days']) ? (int) $opts['min-tls-days'] : null,
+                    minSecurityGrade: $minSecurity,
+                    minSeoScore: isset($opts['min-seo']) ? (int) $opts['min-seo'] : null,
+                    requireCanonical: isset($opts['require-canonical']),
+                    requireSingleH1: isset($opts['require-h1']),
+                    requireOpenGraph: isset($opts['require-og']),
+                    requireIndexable: isset($opts['require-indexable']),
+                    requireRobotsAllowed: isset($opts['require-robots-allowed']),
+                );
+                $assertions = $probe->evaluateBudget($report, $budget);
+            }
+
+            $output = match ($format) {
+                'json' => (new JsonReporter())->render($report, $assertions) . PHP_EOL,
+                'markdown', 'md' => (new MarkdownReporter())->render($report, $assertions),
+                'junit' => $assertions !== null
+                    ? (new JUnitReporter())->render($report, $assertions)
+                    : throw new RuntimeException('JUnit format is only supported with the "check" command.'),
+                default => (new TerminalReporter())->render($report, $assertions, $ansi),
+            };
+
+            fwrite(STDOUT, $output);
+            exit($assertions !== null && !$assertions->passed ? 1 : 0);
+
+        case 'tls':
+            $target = $args[0] ?? null;
+            if ($target === null) {
+                fwrite(STDERR, "Error: Missing <host-or-url>.\n");
+                exit(2);
+            }
+            $cert = $probe->inspectTls(
+                hostOrUrl: $target,
+                port: isset($opts['port']) ? (int) $opts['port'] : null,
+                timeoutSeconds: $timeout,
+                warningThresholdDays: isset($opts['warn-days']) ? (int) $opts['warn-days'] : 30,
+            );
+            if ($format === 'json') {
+                fwrite(STDOUT, json_encode($cert->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            } else {
+                fwrite(STDOUT, sprintf(
+                    "TLS Certificate: %s:%d\nStatus: %s | Days Remaining: %d | Subject: %s | Issuer: %s\nValid: %s -> %s | SANs: %s\n",
+                    $cert->host,
+                    $cert->port,
+                    strtoupper($cert->status->value),
+                    $cert->daysRemaining,
+                    $cert->subjectCn,
+                    $cert->issuerOrg,
+                    $cert->validFrom->format('Y-m-d'),
+                    $cert->validTo->format('Y-m-d'),
+                    implode(', ', $cert->sanDomains),
+                ));
+            }
+            exit($cert->status->isPassing() ? 0 : 1);
+
+        case 'seo':
+            $source = $args[0] ?? null;
+            if ($source === null) {
+                fwrite(STDERR, "Error: Missing <file-or-url>.\n");
+                exit(2);
+            }
+            $loaded = readInputSource($source, $timeout);
+            $baseUrl = isset($opts['base-url']) ? (string) $opts['base-url'] : $loaded['baseUrl'];
+            $seo = $probe->analyzeHtml($loaded['content'], $baseUrl, $loaded['headers']);
+            if ($format === 'json') {
+                fwrite(STDOUT, json_encode($seo->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            } else {
+                fwrite(STDOUT, sprintf(
+                    "SEO Score: %d/100 | Title (%d chars): %s\nDescription (%d chars): %s\nCanonical: %s | Lang/Dir: %s/%s | H1: %d | Images missing alt: %d/%d | Words: %d\n",
+                    $seo->score,
+                    $seo->titleLength,
+                    $seo->title ?? 'missing',
+                    $seo->descriptionLength,
+                    $seo->metaDescription ?? 'missing',
+                    $seo->canonicalUrl ?? 'missing',
+                    $seo->lang ?? 'unset',
+                    $seo->dir ?? 'unset',
+                    $seo->h1Count,
+                    $seo->imagesMissingAlt,
+                    $seo->imageCount,
+                    $seo->wordCount,
+                ));
+            }
+            exit(0);
+
+        case 'robots':
+            $source = $args[0] ?? null;
+            if ($source === null) {
+                fwrite(STDERR, "Error: Missing <file-or-url>.\n");
+                exit(2);
+            }
+            $loaded = readInputSource($source, $timeout);
+            $policy = $probe->parseRobots($loaded['content']);
+            $testPath = isset($opts['test-path']) ? (string) $opts['test-path'] : null;
+            $agent = isset($opts['agent']) ? (string) $opts['agent'] : '*';
+
+            $data = $policy->toArray();
+            if ($testPath !== null) {
+                $allowed = $policy->isAllowed($testPath, $agent);
+                $matched = $policy->matchingRule($testPath, $agent);
+                $data['evaluation'] = [
+                    'path' => $testPath,
+                    'agent' => $agent,
+                    'allowed' => $allowed,
+                    'matchingRule' => $matched?->toArray(),
+                ];
+            }
+
+            if ($format === 'json') {
+                fwrite(STDOUT, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            } else {
+                fwrite(STDOUT, sprintf(
+                    "Robots.txt Policy: %d agent group(s), %d sitemap(s)\n",
+                    count($policy->groups),
+                    count($policy->sitemaps),
+                ));
+                if ($testPath !== null) {
+                    fwrite(STDOUT, sprintf(
+                        "Test [%s] for agent [%s]: %s\n",
+                        $testPath,
+                        $agent,
+                        $data['evaluation']['allowed'] ? 'ALLOWED' : 'DISALLOWED',
+                    ));
+                }
+            }
+            exit(0);
+
+        case 'sitemap':
+            $source = $args[0] ?? null;
+            if ($source === null) {
+                fwrite(STDERR, "Error: Missing <file-or-url>.\n");
+                exit(2);
+            }
+            $loaded = readInputSource($source, $timeout);
+            $sitemap = $probe->parseSitemap($loaded['content']);
+            if ($format === 'json') {
+                fwrite(STDOUT, json_encode($sitemap->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL);
+            } else {
+                fwrite(STDOUT, sprintf(
+                    "Sitemap (%s): valid=%s | URLs=%d | Child sitemaps=%d | Duplicates=%d | Non-HTTPS=%d | Issues=%d\n",
+                    $sitemap->type,
+                    $sitemap->isValid ? 'yes' : 'no',
+                    $sitemap->urlCount,
+                    $sitemap->childSitemapCount,
+                    count($sitemap->duplicateUrls),
+                    count($sitemap->nonHttpsUrls),
+                    count($sitemap->issues),
+                ));
+            }
+            exit($sitemap->isValid ? 0 : 1);
+
+        default:
+            fwrite(STDERR, sprintf("Unknown command: %s\n\n%s", $command, usage()));
+            exit(2);
+    }
+} catch (Throwable $e) {
+    fwrite(STDERR, sprintf("Error: %s\n", $e->getMessage()));
+    exit(1);
+}

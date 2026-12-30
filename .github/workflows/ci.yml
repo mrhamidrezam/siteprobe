@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  tests:
+    name: PHP ${{ matrix.php }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        php: [ '8.4', '8.5' ]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Run unit test suite
+        run: php tests/run.php
+
+      - name: Run example scripts
+        run: |
+          php examples/01_full_site_audit.php
+          php examples/02_seo_and_crawlability.php
+          php examples/03_ci_sla_gate_junit.php
+
+      - name: Smoke test CLI commands
+        run: |
+          php bin/siteprobe --version
+          php bin/siteprobe --help
